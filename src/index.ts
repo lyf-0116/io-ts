@@ -17,6 +17,18 @@ export interface ContextEntry {
   readonly type: Decoder<any, any>
   /** the input data */
   readonly actual?: unknown
+  /**
+   * Role of this context frame in the path a frontend form binds a field to.
+   * Frames created through the public `appendContext` helper and the root
+   * entry added by `Type.decode` leave this undefined and keep the legacy
+   * shape. The shared validation skeleton tags every frame it creates so
+   * that data segments (property names and positions) can be separated from
+   * combinator branches (union candidates and intersection members).
+   *
+   * @category Decode error
+   * @since 2.2.23
+   */
+  readonly segment?: ContextSegmentKind
 }
 
 /**
@@ -24,6 +36,20 @@ export interface ContextEntry {
  * @since 1.0.0
  */
 export interface Context extends ReadonlyArray<ContextEntry> {}
+
+/**
+ * The role of a context frame contributed by a combinator while walking a
+ * collection of child codecs.
+ *
+ * - `property`: an object field or record key (a form field segment)
+ * - `index`: an array or tuple position (a form index segment)
+ * - `candidate`: a union branch ordinal (combinatorial frame, not a field)
+ * - `member`: an intersection member ordinal (combinatorial frame, not a field)
+ *
+ * @category Decode error
+ * @since 2.2.23
+ */
+export type ContextSegmentKind = 'property' | 'index' | 'candidate' | 'member'
 
 /**
  * @category Decode error
@@ -234,17 +260,21 @@ export function getContextEntry(key: string, decoder: Decoder<any, any>): Contex
   return { key, type: decoder }
 }
 
+function appendContextEntry(c: Context, entry: ContextEntry): Context {
+  const len = c.length
+  const r = Array<ContextEntry>(len + 1)
+  for (let i = 0; i < len; i++) {
+    r[i] = c[i]
+  }
+  r[len] = entry
+  return r
+}
+
 /**
  * @since 1.0.0
  */
 export function appendContext(c: Context, key: string, decoder: Decoder<any, any>, actual?: unknown): Context {
-  const len = c.length
-  const r = Array(len + 1)
-  for (let i = 0; i < len; i++) {
-    r[i] = c[i]
-  }
-  r[len] = { key, type: decoder, actual }
-  return r
+  return appendContextEntry(c, { key, type: decoder, actual })
 }
 
 function pushAll<A>(xs: Array<A>, ys: Array<A>): void {
@@ -252,6 +282,87 @@ function pushAll<A>(xs: Array<A>, ys: Array<A>): void {
   for (let i = 0; i < l; i++) {
     xs.push(ys[i])
   }
+}
+
+/**
+ * One item walked by the shared validation skeleton. Every combinator supplies
+ * the path segment it contributes (`key` plus its canonical `kind`), the
+ * value being validated and either a child codec or a custom validation that
+ * owns its own context extension.
+ *
+ * @category Decode error
+ * @since 2.2.23
+ */
+export interface ValidationStep {
+  readonly key: string
+  readonly kind: ContextSegmentKind
+  readonly value: unknown
+  readonly codec?: Decoder<any, any>
+  readonly validate?: (value: unknown, context: Context) => Validation<unknown>
+  readonly index?: number
+}
+
+interface ValidateEachOptions<R> {
+  /**
+   * `all` validates every step and aggregates every error (field sets, partial
+   * fields, arrays, tuples, intersections and records). `first-success` tries
+   * the steps in order and returns the first decoded success immediately,
+   * aggregating every candidate error only when all of them fail (unions).
+   */
+  readonly mode?: 'all' | 'first-success'
+  readonly initial: R
+  /** Drop a failed step's aggregated errors (partial fields with no value). */
+  readonly collectErrors?: (step: ValidationStep) => boolean
+  /** Fold each successful decode into the accumulator; copy-on-write lives here. */
+  readonly reduce?: (acc: R, step: ValidationStep, decoded: unknown) => R
+}
+
+/**
+ * Shared per-item validation skeleton for every combinator that walks a
+ * collection of child codecs. It owns the context extension, the item loop,
+ * error aggregation and the optional copy-on-write fold, so each combinator
+ * only provides its segments and its output shape.
+ *
+ * @category Decode error
+ * @since 2.2.23
+ */
+function validateEach<R>(
+  c: Context,
+  steps: ReadonlyArray<ValidationStep>,
+  options: ValidateEachOptions<R>
+): Validation<R> {
+  const mode = options.mode ?? 'all'
+  const errors: Errors = []
+  let acc = options.initial
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i]
+    let result: Validation<unknown>
+    if (step.validate !== undefined) {
+      result = step.validate(step.value, c)
+    } else {
+      const codec = step.codec as Decoder<any, any>
+      const childContext = appendContextEntry(c, {
+        key: step.key,
+        type: codec,
+        actual: step.value,
+        segment: step.kind
+      })
+      result = codec.validate(step.value, childContext)
+    }
+    if (isLeft(result)) {
+      if (options.collectErrors === undefined || options.collectErrors(step)) {
+        pushAll(errors, result.left)
+      }
+      if (mode === 'first-success') {
+        continue
+      }
+    } else if (mode === 'first-success') {
+      return success(result.right as R)
+    } else if (options.reduce !== undefined) {
+      acc = options.reduce(acc, step, result.right)
+    }
+  }
+  return errors.length > 0 ? failures(errors) : success(acc)
 }
 
 const hasOwnProperty = Object.prototype.hasOwnProperty
@@ -396,31 +507,51 @@ function nonEnumerableRecord<D extends Mixed, C extends Mixed>(
     (u, c) => {
       if (UnknownRecord.is(u)) {
         const a: { [key: string]: any } = {}
-        const errors: Errors = []
         const keys = Object.keys(u)
-        const len = keys.length
         let changed = false
-        for (let i = 0; i < len; i++) {
-          let k = keys[i]
-          const ok = u[k]
-          const domainResult = domain.validate(k, appendContext(c, k, domain, k))
-          if (isLeft(domainResult)) {
-            changed = true
-          } else {
-            const vk = domainResult.right
-            changed = changed || vk !== k
-            k = vk
-            const codomainResult = codomain.validate(ok, appendContext(c, k, codomain, ok))
-            if (isLeft(codomainResult)) {
-              pushAll(errors, codomainResult.left)
-            } else {
-              const vok = codomainResult.right
-              changed = changed || vok !== ok
-              a[k] = vok
+        const steps: ReadonlyArray<ValidationStep> = keys.map((key) => ({
+          key,
+          kind: 'property',
+          value: u[key],
+          validate: (_value, baseContext) => {
+            const domainResult = domain.validate(
+              key,
+              appendContextEntry(baseContext, { key, type: domain, actual: key, segment: 'property' })
+            )
+            if (isLeft(domainResult)) {
+              changed = true
+              return success(undefined)
             }
+            const decodedKey = domainResult.right
+            if (decodedKey !== key) {
+              changed = true
+            }
+            const ok = u[key]
+            const codomainResult = codomain.validate(
+              ok,
+              appendContextEntry(baseContext, {
+                key: decodedKey,
+                type: codomain,
+                actual: ok,
+                segment: 'property'
+              })
+            )
+            if (isLeft(codomainResult)) {
+              return codomainResult
+            }
+            const decodedValue = codomainResult.right
+            if (decodedValue !== ok) {
+              changed = true
+            }
+            a[decodedKey] = decodedValue
+            return codomainResult
           }
+        }))
+        const result = validateEach(c, steps, { initial: null })
+        if (isLeft(result)) {
+          return result
         }
-        return errors.length > 0 ? failures(errors) : success((changed ? a : u) as any)
+        return success((changed ? a : u) as any)
       }
       if (isAnyC(codomain) && Array.isArray(u)) {
         return success(u)
@@ -1270,25 +1401,25 @@ export function array<C extends Mixed>(item: C, name = `Array<${item.name}>`): A
         return e
       }
       const us = e.right
-      const len = us.length
-      let as: Array<TypeOf<C>> = us
-      const errors: Errors = []
-      for (let i = 0; i < len; i++) {
-        const ui = us[i]
-        const result = item.validate(ui, appendContext(c, String(i), item, ui))
-        if (isLeft(result)) {
-          pushAll(errors, result.left)
-        } else {
-          const ai = result.right
-          if (ai !== ui) {
-            if (as === us) {
-              as = us.slice()
-            }
-            as[i] = ai
+      const steps: ReadonlyArray<ValidationStep> = us.map((ui, i) => ({
+        key: String(i),
+        kind: 'index',
+        index: i,
+        codec: item,
+        value: ui
+      }))
+      const result = validateEach<any>(c, steps, {
+        initial: us,
+        reduce: (acc, step, ai) => {
+          if (ai !== step.value) {
+            const next = acc === us ? us.slice() : acc
+            next[step.index as number] = ai
+            return next
           }
+          return acc
         }
-      }
-      return errors.length > 0 ? failures(errors) : success(as)
+      })
+      return result
     },
     item.encode === identity ? identity : (a) => a.map(item.encode),
     item
@@ -1349,27 +1480,27 @@ export function type<P extends Props>(props: P, name: string = getInterfaceTypeN
         return e
       }
       const o = e.right
-      let a = o
-      const errors: Errors = []
-      for (let i = 0; i < len; i++) {
-        const k = keys[i]
-        const ak = a[k]
-        const type = types[i]
-        const result = type.validate(ak, appendContext(c, k, type, ak))
-        if (isLeft(result)) {
-          pushAll(errors, result.left)
-        } else {
-          const vak = result.right
-          if (vak !== ak || (vak === undefined && !hasOwnProperty.call(a, k))) {
+      const steps: ReadonlyArray<ValidationStep> = keys.map((k, i) => ({
+        key: k,
+        kind: 'property',
+        codec: types[i],
+        value: o[k]
+      }))
+      const result = validateEach<any>(c, steps, {
+        initial: o,
+        reduce: (a, step, vak) => {
+          const ak = step.value
+          if (vak !== ak || (vak === undefined && !hasOwnProperty.call(a, step.key))) {
             /* istanbul ignore next */
             if (a === o) {
               a = { ...o }
             }
-            a[k] = vak
+            a[step.key] = vak
           }
+          return a
         }
-      }
-      return errors.length > 0 ? failures(errors) : success(a as any)
+      })
+      return result
     },
     useIdentity(types)
       ? identity
@@ -1445,29 +1576,27 @@ export function partial<P extends Props>(
         return e
       }
       const o = e.right
-      let a = o
-      const errors: Errors = []
-      for (let i = 0; i < len; i++) {
-        const k = keys[i]
-        const ak = a[k]
-        const type = props[k]
-        const result = type.validate(ak, appendContext(c, k, type, ak))
-        if (isLeft(result)) {
-          if (ak !== undefined) {
-            pushAll(errors, result.left)
-          }
-        } else {
-          const vak = result.right
-          if (vak !== ak) {
+      const steps: ReadonlyArray<ValidationStep> = keys.map((k) => ({
+        key: k,
+        kind: 'property',
+        codec: props[k],
+        value: o[k]
+      }))
+      const result = validateEach<any>(c, steps, {
+        initial: o,
+        collectErrors: (step) => step.value !== undefined,
+        reduce: (a, step, vak) => {
+          if (vak !== step.value) {
             /* istanbul ignore next */
             if (a === o) {
               a = { ...o }
             }
-            a[k] = vak
+            a[step.key] = vak
           }
+          return a
         }
-      }
-      return errors.length > 0 ? failures(errors) : success(a as any)
+      })
+      return result
     },
     useIdentity(types)
       ? identity
@@ -1589,7 +1718,10 @@ export function union<CS extends [Mixed, Mixed, ...Array<Mixed>]>(
           return failure(u, c)
         }
         const codec = codecs[i]
-        return codec.validate(r, appendContext(c, String(i), codec, r))
+        return codec.validate(
+          r,
+          appendContextEntry(c, { key: String(i), type: codec, actual: r, segment: 'candidate' })
+        )
       },
       useIdentity(codecs)
         ? identity
@@ -1610,17 +1742,16 @@ export function union<CS extends [Mixed, Mixed, ...Array<Mixed>]>(
       name,
       (u): u is TypeOf<CS[number]> => codecs.some((type) => type.is(u)),
       (u, c) => {
-        const errors: Errors = []
-        for (let i = 0; i < codecs.length; i++) {
-          const codec = codecs[i]
-          const result = codec.validate(u, appendContext(c, String(i), codec, u))
-          if (isLeft(result)) {
-            pushAll(errors, result.left)
-          } else {
-            return success(result.right)
-          }
-        }
-        return failures(errors)
+        const steps: ReadonlyArray<ValidationStep> = codecs.map((codec, i) => ({
+          key: String(i),
+          kind: 'candidate',
+          codec,
+          value: u
+        }))
+        return validateEach<TypeOf<CS[number]>>(c, steps, {
+          mode: 'first-success',
+          initial: undefined as unknown as TypeOf<CS[number]>
+        })
       },
       useIdentity(codecs)
         ? identity
@@ -1705,7 +1836,6 @@ export function intersection<CS extends [Mixed, Mixed, ...Array<Mixed>]>(
   codecs: CS,
   name = `(${codecs.map((type) => type.name).join(' & ')})`
 ): IntersectionC<CS> {
-  const len = codecs.length
   return new IntersectionType(
     name,
     (u: unknown): u is any => codecs.every((type) => type.is(u)),
@@ -1713,17 +1843,23 @@ export function intersection<CS extends [Mixed, Mixed, ...Array<Mixed>]>(
       ? success
       : (u, c) => {
           const us: Array<unknown> = []
-          const errors: Errors = []
-          for (let i = 0; i < len; i++) {
-            const codec = codecs[i]
-            const result = codec.validate(u, appendContext(c, String(i), codec, u))
-            if (isLeft(result)) {
-              pushAll(errors, result.left)
-            } else {
-              us.push(result.right)
+          const steps: ReadonlyArray<ValidationStep> = codecs.map((codec, i) => ({
+            key: String(i),
+            kind: 'member',
+            codec,
+            value: u
+          }))
+          const result = validateEach<Array<unknown>>(c, steps, {
+            initial: us,
+            reduce: (acc, _step, decoded) => {
+              acc.push(decoded)
+              return acc
             }
+          })
+          if (isLeft(result)) {
+            return result
           }
-          return errors.length > 0 ? failures(errors) : success(mergeAll(u, us))
+          return success(mergeAll(u, result.right))
         },
     codecs.length === 0
       ? identity
@@ -1818,26 +1954,29 @@ export function tuple<CS extends [Mixed, ...Array<Mixed>]>(
         return e
       }
       const us = e.right
-      let as: Array<any> = us.length > len ? us.slice(0, len) : us // strip additional components
-      const errors: Errors = []
-      for (let i = 0; i < len; i++) {
-        const a = us[i]
-        const type = codecs[i]
-        const result = type.validate(a, appendContext(c, String(i), type, a))
-        if (isLeft(result)) {
-          pushAll(errors, result.left)
-        } else {
-          const va = result.right
+      const as: Array<any> = us.length > len ? us.slice(0, len) : us // strip additional components
+      const steps: ReadonlyArray<ValidationStep> = codecs.map((type, i) => ({
+        key: String(i),
+        kind: 'index',
+        index: i,
+        codec: type,
+        value: us[i]
+      }))
+      const result = validateEach<any>(c, steps, {
+        initial: as,
+        reduce: (acc, step, va) => {
+          const a = step.value
           if (va !== a) {
             /* istanbul ignore next */
-            if (as === us) {
-              as = us.slice()
+            if (acc === us) {
+              acc = us.slice()
             }
-            as[i] = va
+            acc[step.index as number] = va
           }
+          return acc
         }
-      }
-      return errors.length > 0 ? failures(errors) : success(as)
+      })
+      return result
     },
     useIdentity(codecs) ? identity : (a) => codecs.map((type, i) => type.encode(a[i])),
     codecs

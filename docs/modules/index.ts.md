@@ -29,9 +29,11 @@ Added in v1.0.0
 - [Decode error](#decode-error)
   - [Context (interface)](#context-interface)
   - [ContextEntry (interface)](#contextentry-interface)
+  - [ContextSegmentKind (type alias)](#contextsegmentkind-type-alias)
   - [Errors (interface)](#errors-interface)
   - [Validation (type alias)](#validation-type-alias)
   - [ValidationError (interface)](#validationerror-interface)
+  - [ValidationStep (interface)](#validationstep-interface)
   - [failure](#failure)
   - [failures](#failures)
   - [success](#success)
@@ -389,10 +391,40 @@ export interface ContextEntry {
   readonly type: Decoder<any, any>
   /** the input data */
   readonly actual?: unknown
+  /**
+   * Role of this context frame in the path a frontend form binds a field to.
+   * Frames created through the public `appendContext` helper and the root
+   * entry added by `Type.decode` leave this undefined and keep the legacy
+   * shape. The shared validation skeleton tags every frame it creates so
+   * that data segments (property names and positions) can be separated from
+   * combinator branches (union candidates and intersection members).
+   *
+   * @category Decode error
+   * @since 2.2.23
+   */
+  readonly segment?: ContextSegmentKind
 }
 ```
 
 Added in v1.0.0
+
+## ContextSegmentKind (type alias)
+
+The role of a context frame contributed by a combinator while walking a
+collection of child codecs.
+
+- `property`: an object field or record key (a form field segment)
+- `index`: an array or tuple position (a form index segment)
+- `candidate`: a union branch ordinal (combinatorial frame, not a field)
+- `member`: an intersection member ordinal (combinatorial frame, not a field)
+
+**Signature**
+
+```ts
+export type ContextSegmentKind = 'property' | 'index' | 'candidate' | 'member'
+```
+
+Added in v2.2.23
 
 ## Errors (interface)
 
@@ -430,6 +462,28 @@ export interface ValidationError {
 ```
 
 Added in v1.0.0
+
+## ValidationStep (interface)
+
+One item walked by the shared validation skeleton. Every combinator supplies
+the path segment it contributes (`key` plus its canonical `kind`), the
+value being validated and either a child codec or a custom validation that
+owns its own context extension.
+
+**Signature**
+
+```ts
+export interface ValidationStep {
+  readonly key: string
+  readonly kind: ContextSegmentKind
+  readonly value: unknown
+  readonly codec?: Decoder<any, any>
+  readonly validate?: (value: unknown, context: Context) => Validation<unknown>
+  readonly index?: number
+}
+```
+
+Added in v2.2.23
 
 ## failure
 
